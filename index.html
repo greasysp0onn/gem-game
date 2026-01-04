@@ -1,0 +1,436 @@
+import React, { useState, useEffect, useRef } from 'react';
+
+export default function GemGrabBattle() {
+  const [screen, setScreen] = useState('menu'); // menu, lobby, playing, finished
+  const [roomCode, setRoomCode] = useState('');
+  const [playerName, setPlayerName] = useState('');
+  const [playerId, setPlayerId] = useState('');
+  const [gameData, setGameData] = useState(null);
+  const [playerPosition, setPlayerPosition] = useState({ x: 50, y: 50 });
+  const [error, setError] = useState('');
+  const pollIntervalRef = useRef(null);
+  const updateIntervalRef = useRef(null);
+
+  // Generate random room code
+  const generateRoomCode = () => {
+    return Math.random().toString(36).substring(2, 8).toUpperCase();
+  };
+
+  // Create new game room
+  const createRoom = async () => {
+    if (!playerName.trim()) {
+      setError('Please enter your name');
+      return;
+    }
+
+    const newRoomCode = generateRoomCode();
+    const newPlayerId = 'p1_' + Date.now();
+    
+    const initialGameData = {
+      roomCode: newRoomCode,
+      status: 'waiting',
+      players: {
+        [newPlayerId]: {
+          name: playerName,
+          position: { x: 20, y: 50 },
+          score: 0,
+          ready: false,
+          color: 'blue'
+        }
+      },
+      gems: [],
+      startTime: null,
+      winner: null
+    };
+
+    try {
+      await window.storage.set(`game:${newRoomCode}`, JSON.stringify(initialGameData), true);
+      setRoomCode(newRoomCode);
+      setPlayerId(newPlayerId);
+      setGameData(initialGameData);
+      setScreen('lobby');
+      startPolling(newRoomCode);
+    } catch (err) {
+      setError('Failed to create room: ' + err.message);
+    }
+  };
+
+  // Join existing room
+  const joinRoom = async () => {
+    if (!playerName.trim() || !roomCode.trim()) {
+      setError('Please enter your name and room code');
+      return;
+    }
+
+    try {
+      const result = await window.storage.get(`game:${roomCode.toUpperCase()}`, true);
+      
+      if (!result) {
+        setError('Room not found');
+        return;
+      }
+
+      const data = JSON.parse(result.value);
+      
+      if (Object.keys(data.players).length >= 2) {
+        setError('Room is full');
+        return;
+      }
+
+      const newPlayerId = 'p2_' + Date.now();
+      data.players[newPlayerId] = {
+        name: playerName,
+        position: { x: 80, y: 50 },
+        score: 0,
+        ready: false,
+        color: 'red'
+      };
+
+      await window.storage.set(`game:${roomCode.toUpperCase()}`, JSON.stringify(data), true);
+      setPlayerId(newPlayerId);
+      setGameData(data);
+      setRoomCode(roomCode.toUpperCase());
+      setScreen('lobby');
+      startPolling(roomCode.toUpperCase());
+    } catch (err) {
+      setError('Failed to join room: ' + err.message);
+    }
+  };
+
+  // Poll for game updates
+  const startPolling = (code) => {
+    if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
+    
+    pollIntervalRef.current = setInterval(async () => {
+      try {
+        const result = await window.storage.get(`game:${code}`, true);
+        if (result) {
+          const data = JSON.parse(result.value);
+          setGameData(data);
+          
+          if (data.status === 'playing' && screen !== 'playing') {
+            setScreen('playing');
+            setPlayerPosition(data.players[playerId]?.position || { x: 50, y: 50 });
+          } else if (data.status === 'finished' && screen !== 'finished') {
+            setScreen('finished');
+          }
+        }
+      } catch (err) {
+        console.error('Polling error:', err);
+      }
+    }, 500);
+  };
+
+  // Toggle ready status
+  const toggleReady = async () => {
+    if (!gameData || !playerId) return;
+
+    const updated = { ...gameData };
+    updated.players[playerId].ready = !updated.players[playerId].ready;
+
+    // If both players ready, start game
+    const allReady = Object.values(updated.players).every(p => p.ready);
+    if (allReady && Object.keys(updated.players).length === 2) {
+      updated.status = 'playing';
+      updated.startTime = Date.now();
+      updated.gems = generateGems(5);
+    }
+
+    try {
+      await window.storage.set(`game:${roomCode}`, JSON.stringify(updated), true);
+      setGameData(updated);
+    } catch (err) {
+      console.error('Failed to update ready status:', err);
+    }
+  };
+
+  // Generate random gems
+  const generateGems = (count) => {
+    const gems = [];
+    for (let i = 0; i < count; i++) {
+      gems.push({
+        id: Date.now() + i,
+        x: Math.random() * 90 + 5,
+        y: Math.random() * 80 + 10,
+        color: ['purple', 'yellow', 'green', 'pink', 'orange'][Math.floor(Math.random() * 5)]
+      });
+    }
+    return gems;
+  };
+
+  // Move player
+  const movePlayer = (direction) => {
+    setPlayerPosition(prev => {
+      let newPos = { ...prev };
+      const speed = 5;
+
+      switch (direction) {
+        case 'up': newPos.y = Math.max(0, prev.y - speed); break;
+        case 'down': newPos.y = Math.min(100, prev.y + speed); break;
+        case 'left': newPos.x = Math.max(0, prev.x - speed); break;
+        case 'right': newPos.x = Math.min(100, prev.x + speed); break;
+      }
+
+      updatePlayerPosition(newPos);
+      return newPos;
+    });
+  };
+
+  // Update player position in storage
+  const updatePlayerPosition = async (pos) => {
+    if (!gameData || !playerId) return;
+
+    const updated = { ...gameData };
+    updated.players[playerId].position = pos;
+
+    // Check for gem collection
+    updated.gems = updated.gems.filter(gem => {
+      const dist = Math.sqrt(Math.pow(gem.x - pos.x, 2) + Math.pow(gem.y - pos.y, 2));
+      if (dist < 5) {
+        updated.players[playerId].score++;
+        return false;
+      }
+      return true;
+    });
+
+    // Add new gem if collected
+    if (updated.gems.length < gameData.gems.length) {
+      updated.gems.push(...generateGems(1));
+    }
+
+    // Check for winner
+    if (updated.players[playerId].score >= 15) {
+      updated.status = 'finished';
+      updated.winner = playerId;
+    }
+
+    try {
+      await window.storage.set(`game:${roomCode}`, JSON.stringify(updated), true);
+    } catch (err) {
+      console.error('Failed to update position:', err);
+    }
+  };
+
+  // Keyboard controls
+  useEffect(() => {
+    if (screen !== 'playing') return;
+
+    const handleKeyPress = (e) => {
+      if (e.key === 'ArrowUp' || e.key === 'w') movePlayer('up');
+      if (e.key === 'ArrowDown' || e.key === 's') movePlayer('down');
+      if (e.key === 'ArrowLeft' || e.key === 'a') movePlayer('left');
+      if (e.key === 'ArrowRight' || e.key === 'd') movePlayer('right');
+    };
+
+    window.addEventListener('keydown', handleKeyPress);
+    return () => window.removeEventListener('keydown', handleKeyPress);
+  }, [screen, playerPosition, gameData]);
+
+  // Cleanup intervals
+  useEffect(() => {
+    return () => {
+      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
+      if (updateIntervalRef.current) clearInterval(updateIntervalRef.current);
+    };
+  }, []);
+
+  // Get opponent
+  const opponent = gameData ? Object.entries(gameData.players).find(([id]) => id !== playerId)?.[1] : null;
+  const myPlayer = gameData?.players?.[playerId];
+
+  return (
+    <div className="min-h-screen bg-gradient-to-br from-indigo-900 via-purple-900 to-pink-900 flex items-center justify-center p-4">
+      <div className="w-full max-w-5xl">
+        {/* Menu */}
+        {screen === 'menu' && (
+          <div className="text-center space-y-8">
+            <h1 className="text-6xl font-bold text-white mb-4">💎 Gem Grab Battle 💎</h1>
+            <p className="text-xl text-gray-300">Online multiplayer collection game!</p>
+
+            <div className="bg-white/10 backdrop-blur-md rounded-lg p-8 max-w-md mx-auto">
+              <input
+                type="text"
+                placeholder="Enter your name"
+                value={playerName}
+                onChange={(e) => setPlayerName(e.target.value)}
+                className="w-full px-4 py-3 rounded-lg mb-4 text-lg bg-white/20 text-white placeholder-gray-400 border-2 border-white/30"
+              />
+
+              <button
+                onClick={createRoom}
+                className="w-full bg-gradient-to-r from-green-500 to-emerald-600 text-white px-6 py-3 rounded-lg text-xl font-bold hover:from-green-600 hover:to-emerald-700 mb-3"
+              >
+                Create New Room
+              </button>
+
+              <div className="my-4 text-white/50">OR</div>
+
+              <input
+                type="text"
+                placeholder="Enter room code"
+                value={roomCode}
+                onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
+                className="w-full px-4 py-3 rounded-lg mb-3 text-lg bg-white/20 text-white placeholder-gray-400 border-2 border-white/30"
+              />
+
+              <button
+                onClick={joinRoom}
+                className="w-full bg-gradient-to-r from-blue-500 to-cyan-600 text-white px-6 py-3 rounded-lg text-xl font-bold hover:from-blue-600 hover:to-cyan-700"
+              >
+                Join Room
+              </button>
+
+              {error && <div className="mt-4 text-red-400">{error}</div>}
+            </div>
+
+            <div className="bg-white/10 backdrop-blur-md rounded-lg p-6 max-w-md mx-auto text-gray-200">
+              <p>🎮 Use arrow keys or WASD to move</p>
+              <p>💎 Collect gems to score points</p>
+              <p>🏆 First to 15 gems wins!</p>
+            </div>
+          </div>
+        )}
+
+        {/* Lobby */}
+        {screen === 'lobby' && gameData && (
+          <div className="text-center space-y-8">
+            <h1 className="text-5xl font-bold text-white mb-4">Waiting Room</h1>
+            
+            <div className="bg-white/10 backdrop-blur-md rounded-lg p-8">
+              <div className="text-3xl font-bold text-yellow-400 mb-4">Room Code: {roomCode}</div>
+              <p className="text-gray-300 mb-6">Share this code with your friend!</p>
+
+              <div className="grid grid-cols-2 gap-4 mb-6">
+                {Object.entries(gameData.players).map(([id, player]) => (
+                  <div key={id} className={`bg-${player.color}-500/20 rounded-lg p-6 border-2 border-${player.color}-400`}>
+                    <div className={`text-2xl font-bold text-${player.color}-300 mb-2`}>{player.name}</div>
+                    <div className="text-4xl mb-2">{player.color === 'blue' ? '🔵' : '🔴'}</div>
+                    <div className={`text-lg ${player.ready ? 'text-green-400' : 'text-gray-400'}`}>
+                      {player.ready ? '✓ Ready' : 'Not Ready'}
+                    </div>
+                  </div>
+                ))}
+                
+                {Object.keys(gameData.players).length < 2 && (
+                  <div className="bg-white/5 rounded-lg p-6 border-2 border-dashed border-white/30 flex items-center justify-center">
+                    <div className="text-gray-400">Waiting for player 2...</div>
+                  </div>
+                )}
+              </div>
+
+              {Object.keys(gameData.players).length === 2 && (
+                <button
+                  onClick={toggleReady}
+                  className={`px-8 py-4 rounded-lg text-xl font-bold ${
+                    myPlayer?.ready 
+                      ? 'bg-gray-600 hover:bg-gray-700' 
+                      : 'bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-600 hover:to-emerald-700'
+                  } text-white`}
+                >
+                  {myPlayer?.ready ? 'Not Ready' : 'Ready!'}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Playing */}
+        {screen === 'playing' && gameData && myPlayer && (
+          <div>
+            <div className="flex justify-between mb-4">
+              <div className={`bg-${myPlayer.color}-500/30 backdrop-blur-md rounded-lg p-4 border-2 border-${myPlayer.color}-400`}>
+                <div className={`text-${myPlayer.color}-300 font-bold`}>{myPlayer.name} (You)</div>
+                <div className="text-3xl font-bold text-white">{myPlayer.score} 💎</div>
+              </div>
+              
+              {opponent && (
+                <div className={`bg-${opponent.color}-500/30 backdrop-blur-md rounded-lg p-4 border-2 border-${opponent.color}-400`}>
+                  <div className={`text-${opponent.color}-300 font-bold`}>{opponent.name}</div>
+                  <div className="text-3xl font-bold text-white">{opponent.score} 💎</div>
+                </div>
+              )}
+            </div>
+
+            <div className="relative bg-black/30 backdrop-blur-md rounded-lg border-2 border-white/20" style={{ height: '500px' }}>
+              {/* My player */}
+              <div
+                className={`absolute bg-${myPlayer.color}-500 rounded-full border-4 border-white shadow-lg transition-all duration-100`}
+                style={{
+                  left: `${playerPosition.x}%`,
+                  top: `${playerPosition.y}%`,
+                  width: '40px',
+                  height: '40px',
+                  transform: 'translate(-50%, -50%)'
+                }}
+              />
+
+              {/* Opponent */}
+              {opponent && (
+                <div
+                  className={`absolute bg-${opponent.color}-500 rounded-full border-4 border-white shadow-lg`}
+                  style={{
+                    left: `${opponent.position.x}%`,
+                    top: `${opponent.position.y}%`,
+                    width: '40px',
+                    height: '40px',
+                    transform: 'translate(-50%, -50%)'
+                  }}
+                />
+              )}
+
+              {/* Gems */}
+              {gameData.gems.map(gem => (
+                <div
+                  key={gem.id}
+                  className="absolute text-4xl animate-pulse"
+                  style={{
+                    left: `${gem.x}%`,
+                    top: `${gem.y}%`,
+                    transform: 'translate(-50%, -50%)'
+                  }}
+                >
+                  💎
+                </div>
+              ))}
+            </div>
+
+            <div className="text-center mt-4 text-white/70">
+              Use arrow keys or WASD to move • First to 15 gems wins!
+            </div>
+          </div>
+        )}
+
+        {/* Finished */}
+        {screen === 'finished' && gameData && (
+          <div className="text-center space-y-8">
+            <h1 className="text-6xl font-bold text-white mb-4">🎉 Game Over! 🎉</h1>
+            
+            <div className="text-5xl mb-8">
+              {gameData.winner === playerId ? (
+                <div className="text-green-400">You Win! 🏆</div>
+              ) : (
+                <div className="text-red-400">You Lose!</div>
+              )}
+            </div>
+
+            <div className="flex gap-8 justify-center">
+              {Object.entries(gameData.players).map(([id, player]) => (
+                <div key={id} className={`bg-${player.color}-500/20 backdrop-blur-md rounded-lg p-8 border-2 border-${player.color}-400`}>
+                  <div className={`text-${player.color}-300 text-2xl mb-2`}>{player.name}</div>
+                  <div className="text-6xl font-bold text-white">{player.score} 💎</div>
+                </div>
+              ))}
+            </div>
+
+            <button
+              onClick={() => window.location.reload()}
+              className="bg-gradient-to-r from-purple-600 to-pink-600 text-white px-12 py-4 rounded-lg text-2xl font-bold hover:from-purple-700 hover:to-pink-700"
+            >
+              Play Again
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
